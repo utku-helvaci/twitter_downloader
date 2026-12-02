@@ -1,0 +1,236 @@
+// ==UserScript==
+// @name         X Reposts Media Downloader
+// @namespace    local.twitter-download
+// @version      1.0.0
+// @description  Download original-quality photos and videos from the latest N reposts on an X profile's Reposts tab. Runs entirely in your browser; no external service.
+// @match        https://x.com/*
+// @match        https://twitter.com/*
+// @grant        GM_download
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_registerMenuCommand
+// @connect      pbs.twimg.com
+// @connect      video.twimg.com
+// @run-at       document-idle
+// @noframes
+// ==/UserScript==
+
+// X's web app keeps each loaded timeline in its Redux store. This script reads the
+// Reposts timeline from that store (scrolling to load more when needed), takes the
+// newest N reposts and saves every photo (original size) and the highest-bitrate MP4
+// of every video or GIF with GM_download. It only talks to X's media servers.
+
+(function () {
+  'use strict';
+
+  const REPOSTS_PATH = /^\/([A-Za-z0-9_]{1,15})\/reposts\/?$/;
+  const LABEL = '⬇ Download reposts media';
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  // Firefox runs userscripts in a sandbox; wrappedJSObject reaches the page's own objects.
+  const unwrap = (obj) => (obj && obj.wrappedJSObject) || obj;
+
+  let button = null;
+  let busy = false;
+
+  function setLabel(text) {
+    if (button) button.textContent = text;
+  }
+
+  function getStore() {
+    const nodes = document.querySelectorAll('article[data-testid="tweet"], [data-testid="primaryColumn"]');
+    for (const node of nodes) {
+      const el = unwrap(node);
+      const key = Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+      for (let fiber = key && el[key]; fiber; fiber = fiber.return) {
+        const store = fiber.memoizedProps && fiber.memoizedProps.store;
+        if (store && typeof store.getState === 'function') return store;
+      }
+    }
+    return null;
+  }
+
+  function findTimeline(state, handle) {
+    const users = state.entities.users.entities;
+    const uid = Object.keys(users).find(
+      (id) => String(users[id]?.screen_name).toLowerCase() === handle.toLowerCase());
+    const keys = Object.keys(state.urt).filter((k) => k.endsWith('-reposts'));
+    const key = uid ? keys.find((k) => k.includes(`-${uid}-`)) : keys.length === 1 ? keys[0] : undefined;
+    return key ? state.urt[key] : null;
+  }
+
+  function repostEntries(timeline) {
+    const out = [];
+    for (let i = 0; i < timeline.entries.length; i++) {
+      const e = timeline.entries[i];
+      if (e.type === 'tweet' && e.content?.id && !e.content.promotedMetadata) out.push(e);
+    }
+    return out;
+  }
+
+  // Tweet IDs are snowflakes: the high bits hold milliseconds since 2010-11-04 01:42:54.657 UTC.
+  function idToStamp(id) {
+    const ms = Number((BigInt(id) >> 22n) + 1288834974657n);
+    return new Date(ms).toISOString().slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+  }
+
+  function bestMp4(media) {
+    let best = null;
+    const variants = media.video_info?.variants || [];
+    for (let i = 0; i < variants.length; i++) {
+      const v = variants[i];
+      if (v.content_type === 'video/mp4' && (!best || (v.bitrate || 0) > (best.bitrate || 0))) best = v;
+    }
+    return best ? String(best.url) : null;
+  }
+
+  function collectFiles(state, entries, prefix) {
+    const tweets = state.entities.tweets.entities;
+    const users = state.entities.users.entities;
+    const files = [];
+    const skipped = [];
+    for (const entry of entries) {
+      const repostId = String(entry.content.id);
+      const origId = String(entry.content.retweetedStatusId || tweets[repostId]?.retweeted_status || repostId);
+      const tweet = tweets[origId];
+      const media = tweet?.extended_entities?.media;
+      const link = `https://x.com/i/status/${origId}`;
+      if (!media?.length) {
+        skipped.push(link);
+        continue;
+      }
+      const author = users[String(tweet.user)]?.screen_name || 'unknown';
+      // File names start with the repost time, so they sort newest-last and stay stable across runs.
+      const base = `${prefix}${idToStamp(repostId)}_${author}_${origId}_`;
+      for (let i = 0; i < media.length; i++) {
+        const m = media[i];
+        if (m.type === 'photo') {
+          const [, id, ext] = String(m.media_url_https).match(/\/media\/([^./?]+)\.(\w+)/) || [];
+          if (id) files.push({ kind: 'photo', name: `${base}${i + 1}.${ext}`, url: `https://pbs.twimg.com/media/${id}?format=${ext}&name=orig` });
+        } else {
+          const url = bestMp4(m);
+          if (url) files.push({ kind: 'video', name: `${base}${i + 1}.mp4`, url });
+          else skipped.push(`${link} (stream-only video)`);
+        }
+      }
+    }
+    return { files, skipped };
+  }
+
+  // Scroll until the store holds at least n reposts or the timeline stops growing.
+  async function loadReposts(timeline, n) {
+    const startY = window.scrollY;
+    let last = -1;
+    let stalls = 0;
+    for (;;) {
+      const tl = timeline();
+      const have = repostEntries(tl).length;
+      setLabel(`Loading reposts ${Math.min(have, n)}/${n}…`);
+      if (have >= n || tl.terminatedStatus?.atBottom) break;
+      if (have === last) {
+        if (++stalls >= 5) break;
+      } else {
+        last = have;
+        stalls = 0;
+      }
+      window.scrollTo(0, document.documentElement.scrollHeight);
+      await sleep(1200);
+    }
+    window.scrollTo(0, startY);
+  }
+
+  function download(file) {
+    return new Promise((resolve, reject) => {
+      GM_download({
+        url: file.url,
+        name: file.name,
+        saveAs: false,
+        conflictAction: 'overwrite',
+        onload: () => resolve(),
+        onerror: (err) => reject(new Error((err && err.error) || 'download failed')),
+        ontimeout: () => reject(new Error('timed out')),
+      });
+    });
+  }
+
+  async function run() {
+    if (busy) return;
+    const match = location.pathname.match(REPOSTS_PATH);
+    if (!match) {
+      alert("Open a profile's Reposts tab first (x.com/<user>/reposts).");
+      return;
+    }
+    const handle = match[1];
+    const mode = GM_info.downloadMode || 'native';
+    if (mode === 'disabled') {
+      alert('Downloads are disabled in Tampermonkey: Settings → Downloads → Download Mode.');
+      return;
+    }
+    const answer = prompt('Download photos and videos from how many of the latest reposts?', GM_getValue('count', 10));
+    if (answer === null) return;
+    const n = parseInt(answer, 10);
+    if (!(n > 0)) {
+      alert('Please enter a whole number above 0.');
+      return;
+    }
+    GM_setValue('count', n);
+
+    busy = true;
+    try {
+      const store = getStore();
+      if (!store) throw new Error("could not read X's page data. Wait for the timeline to load, then try again.");
+      const timeline = () => {
+        const tl = findTimeline(store.getState(), handle);
+        if (!tl) throw new Error('the Reposts timeline is not loaded yet. Wait for it to appear, then try again.');
+        return tl;
+      };
+      await loadReposts(timeline, n);
+      const entries = repostEntries(timeline()).slice(0, n);
+      // Only Tampermonkey's "Browser API" download mode can save into a subfolder.
+      const prefix = `${handle}_reposts${mode === 'browser' ? '/' : '_'}`;
+      const { files, skipped } = collectFiles(store.getState(), entries, prefix);
+      const failed = [];
+      for (let i = 0; i < files.length; i++) {
+        setLabel(`Downloading ${i + 1}/${files.length}…`);
+        try {
+          await download(files[i]);
+        } catch (err) {
+          failed.push(`${files[i].name}: ${err.message}`);
+        }
+      }
+      const photos = files.filter((f) => f.kind === 'photo').length;
+      const report = [`${entries.length} reposts: saved ${files.length - failed.length} of ${files.length} files (${photos} photos, ${files.length - photos} videos/GIFs).`];
+      if (entries.length < n) report.push(`Only ${entries.length} reposts could be loaded (X loads more only while this tab is visible).`);
+      if (skipped.length) report.push(`No downloadable media:\n${skipped.join('\n')}`);
+      if (failed.length) {
+        report.push(`Failed:\n${failed.join('\n')}\n\nIn Tampermonkey's settings (Config mode: Advanced → Downloads), ` +
+          'set Download Mode to "Browser API" and make sure jpg, png and mp4 are whitelisted.');
+      }
+      console.log('[reposts-dl]', files);
+      alert(report.join('\n\n'));
+    } catch (err) {
+      alert(`Reposts downloader: ${err.message}`);
+    } finally {
+      busy = false;
+      setLabel(LABEL);
+    }
+  }
+
+  function syncButton() {
+    const show = REPOSTS_PATH.test(location.pathname);
+    if (show && !button) {
+      button = document.createElement('button');
+      button.textContent = LABEL;
+      button.style.cssText =
+        'position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:2147483647;' +
+        'padding:10px 18px;border:0;border-radius:9999px;background:#1d9bf0;color:#fff;' +
+        'font:600 15px system-ui,sans-serif;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.35)';
+      button.addEventListener('click', run);
+      document.body.appendChild(button);
+    }
+    if (button) button.style.display = show ? '' : 'none';
+  }
+
+  GM_registerMenuCommand('Download latest reposts media…', run);
+  setInterval(syncButton, 1000);
+  syncButton();
+})();
