@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Reposts Media Downloader
 // @namespace    local.twitter-download
-// @version      1.1.0
+// @version      1.2.0
 // @description  Download original-quality photos and videos from the latest N reposts (or a range such as the 11th–20th) on an X profile's Reposts tab. Runs entirely in your browser; no external service.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -16,10 +16,10 @@
 // ==/UserScript==
 
 // X's web app keeps each loaded timeline in its Redux store. This script reads the
-// Reposts timeline from that store (scrolling to load more when needed), takes the
-// requested reposts (the newest N, or the A-th to B-th newest) and saves every photo
-// (original size) and the highest-bitrate MP4 of every video or GIF with GM_download.
-// It only talks to X's media servers.
+// Reposts timeline from that store (asking X's own loader for more pages when needed,
+// which also works while the tab is hidden), takes the requested reposts (the newest N,
+// or the A-th to B-th newest) and saves every photo (original size) and the
+// highest-bitrate MP4 of every video or GIF with GM_download. It only talks to X.
 
 (function () {
   'use strict';
@@ -117,26 +117,68 @@
     return { files, skipped };
   }
 
-  // Scroll until the store holds at least n reposts or the timeline stops growing.
+  // fetchBottom() on the timeline container is the action X's infinite scroll calls to load the
+  // next page. Calling it directly also works while the tab is hidden, when scrolling does nothing.
+  function findLoader() {
+    const node = document.querySelector('article[data-testid="tweet"]');
+    const el = node && unwrap(node);
+    const key = el && Object.keys(el).find((k) => k.startsWith('__reactFiber$'));
+    for (let fiber = key && el[key]; fiber; fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (props && typeof props.fetchBottom === 'function') return props;
+    }
+    return null;
+  }
+
+  // While the tab is hidden, X ends a timeline after ~3 pages. Making the page report itself as
+  // visible and focused for the length of a run lets loading continue in the background.
+  // Returns a function that undoes it.
+  function pretendVisible() {
+    const doc = unwrap(document);
+    const sandboxed = doc !== document;
+    // From Firefox's sandbox, functions handed to the page must be exported; without that, skip.
+    if (sandboxed && typeof exportFunction !== 'function') return () => {};
+    const share = (fn) => (sandboxed ? exportFunction(fn, unwrap(window)) : fn);
+    Object.defineProperty(doc, 'hidden', { configurable: true, get: share(() => false) });
+    Object.defineProperty(doc, 'visibilityState', { configurable: true, get: share(() => 'visible') });
+    doc.hasFocus = share(() => true);
+    const swallow = (e) => e.stopImmediatePropagation();
+    window.addEventListener('visibilitychange', swallow, true);
+    return () => {
+      delete doc.hidden;
+      delete doc.visibilityState;
+      delete doc.hasFocus;
+      window.removeEventListener('visibilitychange', swallow, true);
+    };
+  }
+
+  // Load pages until the store holds at least n reposts. Returns true if the timeline ended first.
   async function loadReposts(timeline, n) {
     const startY = window.scrollY;
     let last = -1;
     let stalls = 0;
-    for (;;) {
-      const tl = timeline();
-      const have = repostEntries(tl).length;
-      setLabel(`Loading reposts ${Math.min(have, n)}/${n}…`);
-      if (have >= n || tl.terminatedStatus?.atBottom) break;
-      if (have === last) {
-        if (++stalls >= 5) break;
-      } else {
-        last = have;
-        stalls = 0;
+    try {
+      for (;;) {
+        const tl = timeline();
+        const have = repostEntries(tl).length;
+        setLabel(`Loading reposts ${Math.min(have, n)}/${n}…`);
+        if (have >= n) return false;
+        if (tl.terminatedStatus?.atBottom) return true;
+        if (have === last) {
+          if (++stalls >= 3) return false;
+        } else {
+          last = have;
+          stalls = 0;
+        }
+        const loader = findLoader();
+        if (loader) loader.fetchBottom();
+        else window.scrollTo(0, document.documentElement.scrollHeight); // fallback if X renames it
+        // Wait up to ~10 s for the page (hidden tabs run timers at most once a second, so longer there).
+        for (let i = 0; i < 20 && repostEntries(timeline()).length === have; i++) await sleep(500);
       }
-      window.scrollTo(0, document.documentElement.scrollHeight);
-      await sleep(1200);
+    } finally {
+      window.scrollTo(0, startY);
     }
-    window.scrollTo(0, startY);
   }
 
   function download(file) {
@@ -187,6 +229,7 @@
     GM_setValue('range', answer.trim());
 
     busy = true;
+    let restoreVisibility = null;
     try {
       const store = getStore();
       if (!store) throw new Error("could not read X's page data. Wait for the timeline to load, then try again.");
@@ -195,7 +238,8 @@
         if (!tl) throw new Error('the Reposts timeline is not loaded yet. Wait for it to appear, then try again.');
         return tl;
       };
-      await loadReposts(timeline, range.end);
+      restoreVisibility = pretendVisible();
+      const ended = await loadReposts(timeline, range.end);
       const loaded = repostEntries(timeline());
       const entries = loaded.slice(range.start - 1, range.end);
       if (!entries.length) throw new Error(`only ${loaded.length} reposts could be loaded, so there is no repost #${range.start}.`);
@@ -214,7 +258,11 @@
       const photos = files.filter((f) => f.kind === 'photo').length;
       const last = range.start + entries.length - 1;
       const report = [`Reposts ${range.start}–${last}: saved ${files.length - failed.length} of ${files.length} files (${photos} photos, ${files.length - photos} videos/GIFs).`];
-      if (loaded.length < range.end) report.push(`Only ${loaded.length} reposts could be loaded (X loads more only while this tab is visible).`);
+      if (loaded.length < range.end) {
+        report.push(ended
+          ? `That's all of them: there are only ${loaded.length} reposts.`
+          : `Only ${loaded.length} reposts could be loaded; X stopped sending more. Try again later.`);
+      }
       if (skipped.length) report.push(`No downloadable media:\n${skipped.join('\n')}`);
       if (failed.length) {
         report.push(`Failed:\n${failed.join('\n')}\n\nIn Tampermonkey's settings (Config mode: Advanced → Downloads), ` +
@@ -225,6 +273,7 @@
     } catch (err) {
       alert(`Reposts downloader: ${err.message}`);
     } finally {
+      if (restoreVisibility) restoreVisibility();
       busy = false;
       setLabel(LABEL);
     }
