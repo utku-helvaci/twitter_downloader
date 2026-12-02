@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         X Reposts Media Downloader
 // @namespace    local.twitter-download
-// @version      1.0.0
-// @description  Download original-quality photos and videos from the latest N reposts on an X profile's Reposts tab. Runs entirely in your browser; no external service.
+// @version      1.1.0
+// @description  Download original-quality photos and videos from the latest N reposts (or a range such as the 11th–20th) on an X profile's Reposts tab. Runs entirely in your browser; no external service.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
 // @grant        GM_download
@@ -17,8 +17,9 @@
 
 // X's web app keeps each loaded timeline in its Redux store. This script reads the
 // Reposts timeline from that store (scrolling to load more when needed), takes the
-// newest N reposts and saves every photo (original size) and the highest-bitrate MP4
-// of every video or GIF with GM_download. It only talks to X's media servers.
+// requested reposts (the newest N, or the A-th to B-th newest) and saves every photo
+// (original size) and the highest-bitrate MP4 of every video or GIF with GM_download.
+// It only talks to X's media servers.
 
 (function () {
   'use strict';
@@ -152,6 +153,15 @@
     });
   }
 
+  // "10" means reposts 1–10 (1 = newest); "11-20" continues from the 11th newest to the 20th.
+  function parseRange(text) {
+    const m = String(text).trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
+    if (!m) return null;
+    const start = m[2] ? Number(m[1]) : 1;
+    const end = Number(m[2] || m[1]);
+    return start >= 1 && end >= start ? { start, end } : null;
+  }
+
   async function run() {
     if (busy) return;
     const match = location.pathname.match(REPOSTS_PATH);
@@ -165,14 +175,16 @@
       alert('Downloads are disabled in Tampermonkey: Settings → Downloads → Download Mode.');
       return;
     }
-    const answer = prompt('Download photos and videos from how many of the latest reposts?', GM_getValue('count', 10));
+    const answer = prompt(
+      'Which reposts? Enter N for the latest N, or A-B to start from the A-th newest (e.g. 11-20).',
+      GM_getValue('range', '10'));
     if (answer === null) return;
-    const n = parseInt(answer, 10);
-    if (!(n > 0)) {
-      alert('Please enter a whole number above 0.');
+    const range = parseRange(answer);
+    if (!range) {
+      alert('Enter a number like 10, or a range like 11-20.');
       return;
     }
-    GM_setValue('count', n);
+    GM_setValue('range', answer.trim());
 
     busy = true;
     try {
@@ -183,8 +195,10 @@
         if (!tl) throw new Error('the Reposts timeline is not loaded yet. Wait for it to appear, then try again.');
         return tl;
       };
-      await loadReposts(timeline, n);
-      const entries = repostEntries(timeline()).slice(0, n);
+      await loadReposts(timeline, range.end);
+      const loaded = repostEntries(timeline());
+      const entries = loaded.slice(range.start - 1, range.end);
+      if (!entries.length) throw new Error(`only ${loaded.length} reposts could be loaded, so there is no repost #${range.start}.`);
       // Only Tampermonkey's "Browser API" download mode can save into a subfolder.
       const prefix = `${handle}_reposts${mode === 'browser' ? '/' : '_'}`;
       const { files, skipped } = collectFiles(store.getState(), entries, prefix);
@@ -198,8 +212,9 @@
         }
       }
       const photos = files.filter((f) => f.kind === 'photo').length;
-      const report = [`${entries.length} reposts: saved ${files.length - failed.length} of ${files.length} files (${photos} photos, ${files.length - photos} videos/GIFs).`];
-      if (entries.length < n) report.push(`Only ${entries.length} reposts could be loaded (X loads more only while this tab is visible).`);
+      const last = range.start + entries.length - 1;
+      const report = [`Reposts ${range.start}–${last}: saved ${files.length - failed.length} of ${files.length} files (${photos} photos, ${files.length - photos} videos/GIFs).`];
+      if (loaded.length < range.end) report.push(`Only ${loaded.length} reposts could be loaded (X loads more only while this tab is visible).`);
       if (skipped.length) report.push(`No downloadable media:\n${skipped.join('\n')}`);
       if (failed.length) {
         report.push(`Failed:\n${failed.join('\n')}\n\nIn Tampermonkey's settings (Config mode: Advanced → Downloads), ` +
@@ -230,7 +245,7 @@
     if (button) button.style.display = show ? '' : 'none';
   }
 
-  GM_registerMenuCommand('Download latest reposts media…', run);
+  GM_registerMenuCommand('Download reposts media…', run);
   setInterval(syncButton, 1000);
   syncButton();
 })();
