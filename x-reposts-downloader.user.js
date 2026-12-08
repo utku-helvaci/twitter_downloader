@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Reposts Media Downloader
 // @namespace    local.twitter-download
-// @version      1.4.0
+// @version      1.5.0
 // @description  Download original-quality photos and videos from the latest N reposts (or a range such as the 11th–20th) on an X profile's Reposts tab. Runs entirely in your browser; no external service.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -134,6 +134,42 @@
     return null;
   }
 
+  // X's bottom cursor is Thrift binary, base64url: {1: {1: i64 sort position, 2: i64 (oldest repost
+  // ID - 1), 3: i32 2 (= Bottom)}}.
+  function makeBottomCursor(sortBase, maxId) {
+    const dv = new DataView(new ArrayBuffer(34));
+    [0x0c, 0, 1, 0x0a, 0, 1].forEach((b, i) => dv.setUint8(i, b));
+    dv.setBigInt64(6, sortBase);
+    [0x0a, 0, 2].forEach((b, i) => dv.setUint8(14 + i, b));
+    dv.setBigInt64(17, maxId);
+    [0x08, 0, 3].forEach((b, i) => dv.setUint8(25 + i, b));
+    dv.setInt32(28, 2); // bytes 32 and 33 stay 0: end of both structs
+    let s = '';
+    new Uint8Array(dv.buffer).forEach((b) => { s += String.fromCharCode(b); });
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  // Sometimes X sends a page without a next-page cursor, and its loader then keeps re-requesting the
+  // previous page. Build the missing cursor from the oldest repost loaded and append it, so the next
+  // fetchBottom() asks for the reposts after it.
+  function ensureBottomCursor(tl) {
+    const entries = tl.entries;
+    const last = entries[entries.length - 1];
+    if (!last || last.type !== 'tweet') return;
+    let template = null;
+    for (let i = entries.length - 1; i >= 0 && !template; i--) {
+      if (entries[i].type === 'timelineCursor' && entries[i].content?.cursorType === 'Bottom') template = entries[i];
+    }
+    if (!template) return;
+    const sort = BigInt(String(last.sortIndex));
+    const page = unwrap(window);
+    const entry = page.JSON.parse(page.JSON.stringify(template)); // made by the page, so X can read it
+    entry.entryId = `cursor-bottom-${sort - 1n}`;
+    entry.sortIndex = String(sort - 1n);
+    entry.content.value = makeBottomCursor(sort - 3n, BigInt(String(last.content.id)) - 1n);
+    entries.push(entry);
+  }
+
   // Load pages until the store holds at least n reposts or X stops returning new ones.
   async function loadReposts(timeline, n) {
     const startY = window.scrollY;
@@ -155,6 +191,7 @@
         // 180 reposts), and X then refuses to load more. The next page still loads, so clear that
         // flag; the real end is when pages stop bringing new reposts.
         if (tl.terminatedStatus?.atBottom) tl.terminatedStatus.atBottom = false;
+        ensureBottomCursor(tl);
         const loader = findLoader();
         if (loader) loader.fetchBottom();
         else window.scrollTo(0, document.documentElement.scrollHeight); // fallback if X renames it
