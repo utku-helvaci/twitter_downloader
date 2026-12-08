@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Reposts Media Downloader
 // @namespace    local.twitter-download
-// @version      1.3.0
+// @version      1.4.0
 // @description  Download original-quality photos and videos from the latest N reposts (or a range such as the 11th–20th) on an X profile's Reposts tab. Runs entirely in your browser; no external service.
 // @match        https://x.com/*
 // @match        https://twitter.com/*
@@ -26,6 +26,10 @@
 
   const REPOSTS_PATH = /^\/([A-Za-z0-9_]{1,15})\/reposts\/?$/;
   const LABEL = '⬇ Download reposts media';
+  // When X stops sending reposts (usually rate limiting), wait this long and ask again; give up
+  // after this many waits in a row bring nothing new (X's rate-limit windows are 15 minutes).
+  const RETRY_WAIT_MIN = 5;
+  const MAX_EMPTY_WAITS = 3;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   // Firefox runs userscripts in a sandbox; wrappedJSObject reaches the page's own objects.
   const unwrap = (obj) => (obj && obj.wrappedJSObject) || obj;
@@ -176,6 +180,30 @@
     });
   }
 
+  async function saveReposts(state, entries, prefix, tally, label) {
+    const { files, skipped } = collectFiles(state, entries, prefix);
+    tally.skipped.push(...skipped);
+    for (let i = 0; i < files.length; i++) {
+      setLabel(`Saving reposts ${label}: file ${i + 1}/${files.length}…`);
+      try {
+        await download(files[i]);
+      } catch (err) {
+        tally.failed.push(`${files[i].name}: ${err.message}`);
+      }
+    }
+    tally.files += files.length;
+    tally.photos += files.filter((f) => f.kind === 'photo').length;
+  }
+
+  async function waitMinutes(minutes, reason) {
+    const until = Date.now() + minutes * 60000;
+    while (Date.now() < until) {
+      const s = Math.ceil((until - Date.now()) / 1000);
+      setLabel(`${reason}; retrying in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`);
+      await sleep(1000);
+    }
+  }
+
   // "10" means reposts 1–10 (1 = newest); "11-20" continues from the 11th newest to the 20th.
   function parseRange(text) {
     const m = String(text).trim().match(/^(\d+)(?:\s*-\s*(\d+))?$/);
@@ -218,35 +246,44 @@
         if (!tl) throw new Error('the Reposts timeline is not loaded yet. Wait for it to appear, then try again.');
         return tl;
       };
-      await loadReposts(timeline, range.end);
-      const loaded = repostEntries(timeline());
-      const entries = loaded.slice(range.start - 1, range.end);
-      if (!entries.length) throw new Error(`only ${loaded.length} reposts could be loaded, so there is no repost #${range.start}.`);
       // Only Tampermonkey's "Browser API" download mode can save into a subfolder.
       const prefix = `${handle}_reposts${mode === 'browser' ? '/' : '_'}`;
-      const { files, skipped } = collectFiles(store.getState(), entries, prefix);
-      const failed = [];
-      for (let i = 0; i < files.length; i++) {
-        setLabel(`Downloading ${i + 1}/${files.length}…`);
-        try {
-          await download(files[i]);
-        } catch (err) {
-          failed.push(`${files[i].name}: ${err.message}`);
+      const tally = { files: 0, photos: 0, failed: [], skipped: [] };
+      let next = range.start; // position of the next repost to save
+      let loadedCount = 0;
+      // Work in batches: load as far as X allows, save those reposts, and when X stops sending,
+      // wait and ask for the same next page again. Staying on the page (no reload) means the
+      // reposts already loaded never have to be fetched again.
+      for (let emptyWaits = 0; ;) {
+        await loadReposts(timeline, range.end);
+        const loaded = repostEntries(timeline());
+        loadedCount = loaded.length;
+        const upTo = Math.min(loadedCount, range.end);
+        if (upTo >= next) {
+          await saveReposts(store.getState(), loaded.slice(next - 1, upTo), prefix, tally, `${next}–${upTo}`);
+          next = upTo + 1;
+          emptyWaits = 0;
         }
+        if (next > range.end || emptyWaits >= MAX_EMPTY_WAITS) break;
+        emptyWaits++;
+        await waitMinutes(RETRY_WAIT_MIN, `X stopped at #${loadedCount}`);
       }
-      const photos = files.filter((f) => f.kind === 'photo').length;
-      const last = range.start + entries.length - 1;
-      const report = [`Reposts ${range.start}–${last}: saved ${files.length - failed.length} of ${files.length} files (${photos} photos, ${files.length - photos} videos/GIFs).`];
-      if (loaded.length < range.end) {
-        report.push(`Stopped after repost #${loaded.length}: X returned no more. If you have more, X is ` +
-          `probably rate-limiting; wait a while, reload, and continue with ${loaded.length + 1}-${range.end}.`);
+      const photos = tally.photos;
+      const report = [];
+      if (next > range.start) {
+        report.push(`Reposts ${range.start}–${next - 1}: saved ${tally.files - tally.failed.length} of ${tally.files} ` +
+          `files (${photos} photos, ${tally.files - photos} videos/GIFs).`);
       }
-      if (skipped.length) report.push(`No downloadable media:\n${skipped.join('\n')}`);
-      if (failed.length) {
-        report.push(`Failed:\n${failed.join('\n')}\n\nIn Tampermonkey's settings (Config mode: Advanced → Downloads), ` +
+      if (next <= range.end) {
+        report.push(`Stopped after repost #${loadedCount}: X sent nothing new for ` +
+          `${MAX_EMPTY_WAITS * RETRY_WAIT_MIN} minutes, so that is probably all of them. ` +
+          `To try again later, reload and continue with ${next}-${range.end}.`);
+      }
+      if (tally.skipped.length) report.push(`No downloadable media:\n${tally.skipped.join('\n')}`);
+      if (tally.failed.length) {
+        report.push(`Failed:\n${tally.failed.join('\n')}\n\nIn Tampermonkey's settings (Config mode: Advanced → Downloads), ` +
           'set Download Mode to "Browser API" and make sure jpg, png and mp4 are whitelisted.');
       }
-      console.log('[reposts-dl]', files);
       alert(report.join('\n\n'));
     } catch (err) {
       alert(`Reposts downloader: ${err.message}`);
